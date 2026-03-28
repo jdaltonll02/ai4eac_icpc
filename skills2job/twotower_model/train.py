@@ -1,0 +1,152 @@
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from pathlib import Path
+
+from .model import TwoTowerModel
+from common import config, seed
+
+SKILL_COLS = [f'skill_{i}' for i in range(1, 6)]
+OCC_COLS = [f'occ_{i}' for i in range(1, 6)]
+
+class JobSkillMetaDataset(Dataset):
+    def __init__(self, skill_id_arr, job_id_arr, labels, skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr):
+        self.skill_id_arr = skill_id_arr
+        self.job_id_arr = job_id_arr
+        self.labels = labels
+        self.skill_cat_arr = skill_cat_arr
+        self.skill_subcat_arr = skill_subcat_arr
+        self.skill_type_arr = skill_type_arr
+        self.job_group_arr = job_group_arr
+        self.job_career_arr = job_career_arr
+    def __len__(self):
+        return len(self.labels)
+    def __getitem__(self, idx):
+        return (
+            torch.tensor(self.skill_id_arr[idx], dtype=torch.long),
+            torch.tensor(self.job_id_arr[idx], dtype=torch.long),
+            torch.tensor(self.labels[idx], dtype=torch.float32),
+            torch.tensor(self.skill_cat_arr[idx], dtype=torch.long),
+            torch.tensor(self.skill_subcat_arr[idx], dtype=torch.long),
+            torch.tensor(self.skill_type_arr[idx], dtype=torch.long),
+            torch.tensor(self.job_group_arr[idx], dtype=torch.long),
+            torch.tensor(self.job_career_arr[idx], dtype=torch.long)
+        )
+
+def build_id_maps(train_df, skills_df, occs_df):
+    all_skill_ids = pd.unique(pd.Series(skills_df['ID'].tolist() + [sid for row in train_df[SKILL_COLS].values for sid in row]))
+    skill2idx = {sid: i for i, sid in enumerate(all_skill_ids)}
+    all_occ_ids = pd.unique(pd.Series(occs_df['ID'].tolist() + [oid for row in train_df[OCC_COLS].values for oid in row]))
+    occ2idx = {oid: i for i, oid in enumerate(all_occ_ids)}
+    cat2idx = {cat: i for i, cat in enumerate(pd.unique(skills_df['CATEGORY_NAME']))}
+    subcat2idx = {subcat: i for i, subcat in enumerate(pd.unique(skills_df['SUBCATEGORY_NAME']))}
+    type2idx = {typ: i for i, typ in enumerate(pd.unique(skills_df['TYPE']))}
+    group2idx = {grp: i for i, grp in enumerate(pd.unique(occs_df['OCCUPATION_GROUP_NAME']))}
+    career2idx = {car: i for i, car in enumerate(pd.unique(occs_df['CAREER_AREA_NAME']))}
+    return skill2idx, occ2idx, cat2idx, subcat2idx, type2idx, group2idx, career2idx
+
+def create_training_samples(train_df, skill2idx, occ2idx, num_neg=5):
+    skill_id_arr, job_id_arr, labels = [], [], []
+    occ_id_list = list(occ2idx.keys())
+    for _, row in train_df.iterrows():
+        skill_ids = [skill2idx[sid] for sid in row[SKILL_COLS]]
+        for occ in row[OCC_COLS]:
+            job_id = occ2idx[occ]
+            skill_id_arr.append(skill_ids)
+            job_id_arr.append(job_id)
+            labels.append(1.0)
+        true_occs = set(row[OCC_COLS])
+        neg_candidates = [oid for oid in occ_id_list if oid not in true_occs]
+        if len(neg_candidates) >= num_neg*len(row[OCC_COLS]):
+            neg_samples = np.random.choice(neg_candidates, size=num_neg*len(row[OCC_COLS]), replace=False)
+        else:
+            neg_samples = np.random.choice(neg_candidates, size=num_neg*len(row[OCC_COLS]), replace=True)
+        for occ in neg_samples:
+            job_id = occ2idx[occ]
+            skill_id_arr.append(skill_ids)
+            job_id_arr.append(job_id)
+            labels.append(0.0)
+    return np.array(skill_id_arr), np.array(job_id_arr), np.array(labels)
+
+def train():
+    seed.set_seed(42)
+    train_df = pd.read_csv(config.RAW_DATA_DIR / 'Train.csv')
+    skills_df = pd.read_csv(config.RAW_DATA_DIR / 'Skills.csv')
+    occs_df = pd.read_csv(config.RAW_DATA_DIR / 'Occupations.csv')
+
+    skill2idx, occ2idx, cat2idx, subcat2idx, type2idx, group2idx, career2idx = build_id_maps(train_df, skills_df, occs_df)
+    num_skills = len(skill2idx)
+    num_jobs = len(occ2idx)
+    num_skill_per_user = 5
+    num_skill_cats = len(cat2idx)
+    num_skill_subcats = len(subcat2idx)
+    num_skill_types = len(type2idx)
+    num_job_groups = len(group2idx)
+    num_job_careers = len(career2idx)
+
+    skill_meta = skills_df.set_index('ID')[['CATEGORY_NAME', 'SUBCATEGORY_NAME', 'TYPE']].to_dict('index')
+    occ_meta = occs_df.set_index('ID')[['OCCUPATION_GROUP_NAME', 'CAREER_AREA_NAME']].to_dict('index')
+
+    skill_id_arr, job_id_arr, labels = create_training_samples(train_df, skill2idx, occ2idx, num_neg=2)
+
+    skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr = [], [], [], [], []
+    for skill_ids, job_id in zip(skill_id_arr, job_id_arr):
+        cats, subcats, types = [], [], []
+        for idx in skill_ids:
+            sid = list(skill2idx.keys())[list(skill2idx.values()).index(idx)]
+            meta = skill_meta.get(sid, {'CATEGORY_NAME': list(cat2idx.keys())[0], 'SUBCATEGORY_NAME': list(subcat2idx.keys())[0], 'TYPE': list(type2idx.keys())[0]})
+            cats.append(cat2idx[meta['CATEGORY_NAME']])
+            subcats.append(subcat2idx[meta['SUBCATEGORY_NAME']])
+            types.append(type2idx[meta['TYPE']])
+        skill_cat_arr.append(cats)
+        skill_subcat_arr.append(subcats)
+        skill_type_arr.append(types)
+        oid = list(occ2idx.keys())[list(occ2idx.values()).index(job_id)]
+        meta = occ_meta.get(oid, {'OCCUPATION_GROUP_NAME': list(group2idx.keys())[0], 'CAREER_AREA_NAME': list(career2idx.keys())[0]})
+        job_group_arr.append(group2idx[meta['OCCUPATION_GROUP_NAME']])
+        job_career_arr.append(career2idx[meta['CAREER_AREA_NAME']])
+
+    dataset = JobSkillMetaDataset(skill_id_arr, job_id_arr, labels, skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr)
+    loader = DataLoader(dataset, batch_size=128, shuffle=True)
+
+    model = TwoTowerModel(
+        num_skills=num_skills, num_skill_per_user=num_skill_per_user, num_jobs=num_jobs,
+        num_skill_cats=num_skill_cats, num_skill_subcats=num_skill_subcats, num_skill_types=num_skill_types,
+        num_job_groups=num_job_groups, num_job_careers=num_job_careers, emb_dim=256, dropout=0.2)
+    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+    criterion = nn.BCEWithLogitsLoss()
+
+    model.train()
+    for epoch in range(300):
+        total_loss = 0
+        for skill_ids, job_ids, label, skill_cats, skill_subcats, skill_types, job_groups, job_careers in loader:
+            optimizer.zero_grad()
+            score = model.score(skill_ids, job_ids, skill_cats, skill_subcats, skill_types, job_groups, job_careers)
+            loss = criterion(score, label)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item() * skill_ids.size(0)
+        print(f"Epoch {epoch+1}, Loss: {total_loss/len(dataset):.4f}")
+
+    torch.save(model.state_dict(), 'twotower_model.pt')
+    import pickle
+    with open('twotower_skill2idx.pkl', 'wb') as f:
+        pickle.dump(skill2idx, f)
+    with open('twotower_occ2idx.pkl', 'wb') as f:
+        pickle.dump(occ2idx, f)
+    with open('twotower_cat2idx.pkl', 'wb') as f:
+        pickle.dump(cat2idx, f)
+    with open('twotower_subcat2idx.pkl', 'wb') as f:
+        pickle.dump(subcat2idx, f)
+    with open('twotower_type2idx.pkl', 'wb') as f:
+        pickle.dump(type2idx, f)
+    with open('twotower_group2idx.pkl', 'wb') as f:
+        pickle.dump(group2idx, f)
+    with open('twotower_career2idx.pkl', 'wb') as f:
+        pickle.dump(career2idx, f)
+
+if __name__ == '__main__':
+    train()
