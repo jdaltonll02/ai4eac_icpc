@@ -5,3 +5,4 @@
 slurm_logs/
 slurm/
 __pycache__/
+*.pt
