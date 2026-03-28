@@ -1,3 +1,4 @@
+
 import pandas as pd
 import numpy as np
 import torch
@@ -5,6 +6,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
+import yaml
 
 from .model import TwoTowerModel
 from common import config, seed
@@ -72,7 +74,15 @@ def create_training_samples(train_df, skill2idx, occ2idx, num_neg=5):
     return np.array(skill_id_arr), np.array(job_id_arr), np.array(labels)
 
 def train():
-    seed.set_seed(42)
+    # Select device
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Using device: {device}")
+    # Load hyperparameters from config.yml
+    config_path = Path(__file__).parent / 'config.yml'
+    with open(config_path, 'r') as f:
+        cfg = yaml.safe_load(f)
+
+    seed.set_seed(cfg.get('seed', 42))
     train_df = pd.read_csv(config.RAW_DATA_DIR / 'Train.csv')
     skills_df = pd.read_csv(config.RAW_DATA_DIR / 'Skills.csv')
     occs_df = pd.read_csv(config.RAW_DATA_DIR / 'Occupations.csv')
@@ -90,7 +100,9 @@ def train():
     skill_meta = skills_df.set_index('ID')[['CATEGORY_NAME', 'SUBCATEGORY_NAME', 'TYPE']].to_dict('index')
     occ_meta = occs_df.set_index('ID')[['OCCUPATION_GROUP_NAME', 'CAREER_AREA_NAME']].to_dict('index')
 
-    skill_id_arr, job_id_arr, labels = create_training_samples(train_df, skill2idx, occ2idx, num_neg=2)
+    skill_id_arr, job_id_arr, labels = create_training_samples(
+        train_df, skill2idx, occ2idx, num_neg=cfg.get('num_negatives', 2)
+    )
 
     skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr = [], [], [], [], []
     for skill_ids, job_id in zip(skill_id_arr, job_id_arr):
@@ -110,25 +122,58 @@ def train():
         job_career_arr.append(career2idx[meta['CAREER_AREA_NAME']])
 
     dataset = JobSkillMetaDataset(skill_id_arr, job_id_arr, labels, skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr)
-    loader = DataLoader(dataset, batch_size=128, shuffle=True)
+    loader = DataLoader(dataset, batch_size=cfg.get('batch_size', 128), shuffle=True)
 
     model = TwoTowerModel(
         num_skills=num_skills, num_skill_per_user=num_skill_per_user, num_jobs=num_jobs,
         num_skill_cats=num_skill_cats, num_skill_subcats=num_skill_subcats, num_skill_types=num_skill_types,
-        num_job_groups=num_job_groups, num_job_careers=num_job_careers, emb_dim=256, dropout=0.2)
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+        num_job_groups=num_job_groups, num_job_careers=num_job_careers,
+        emb_dim=cfg.get('embedding_dim', 256), dropout=cfg.get('dropout', 0.2)
+    ).to(device)
+
+    # Optimizer selection
+    optimizer_name = cfg.get('optimizer', 'adam').lower()
+    weight_decay = cfg.get('weight_decay', 0.0)
+    lr = cfg.get('learning_rate', 1e-3)
+    if optimizer_name == 'adam':
+        optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    elif optimizer_name == 'sgd':
+        optimizer = optim.SGD(model.parameters(), lr=lr, weight_decay=weight_decay)
+    else:
+        raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+    # Scheduler (optional)
+    scheduler = None
+    if 'scheduler' in cfg and cfg['scheduler']:
+        sched_cfg = cfg['scheduler']
+        if sched_cfg.get('type', '').lower() == 'steplr':
+            scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=sched_cfg.get('step_size', 10), gamma=sched_cfg.get('gamma', 0.1))
+        # Add more schedulers as needed
+
     criterion = nn.BCEWithLogitsLoss()
 
     model.train()
-    for epoch in range(300):
+    for epoch in range(cfg.get('epochs', 30)):
         total_loss = 0
         for skill_ids, job_ids, label, skill_cats, skill_subcats, skill_types, job_groups, job_careers in loader:
+            # Move tensors to device
+            skill_ids = skill_ids.to(device)
+            job_ids = job_ids.to(device)
+            label = label.to(device)
+            skill_cats = skill_cats.to(device)
+            skill_subcats = skill_subcats.to(device)
+            skill_types = skill_types.to(device)
+            job_groups = job_groups.to(device)
+            job_careers = job_careers.to(device)
+
             optimizer.zero_grad()
             score = model.score(skill_ids, job_ids, skill_cats, skill_subcats, skill_types, job_groups, job_careers)
             loss = criterion(score, label)
             loss.backward()
             optimizer.step()
             total_loss += loss.item() * skill_ids.size(0)
+        if scheduler is not None:
+            scheduler.step()
         print(f"Epoch {epoch+1}, Loss: {total_loss/len(dataset):.4f}")
 
     torch.save(model.state_dict(), 'twotower_model.pt')

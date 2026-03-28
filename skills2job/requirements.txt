@@ -5,3 +5,4 @@ lightgbm
 torch
 sentence-transformers
 tqdm
+pyyaml
