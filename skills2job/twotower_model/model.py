@@ -1,11 +1,37 @@
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def get_activation(name):
+    if name == 'relu':
+        return nn.ReLU()
+    elif name == 'gelu':
+        return nn.GELU()
+    elif name == 'tanh':
+        return nn.Tanh()
+    elif name == 'leakyrelu':
+        return nn.LeakyReLU()
+    else:
+        raise ValueError(f"Unsupported activation: {name}")
+
+def make_mlp(input_dim, hidden_dim, output_dim, depth, dropout, activation, batchnorm):
+    layers = []
+    for i in range(depth):
+        in_dim = input_dim if i == 0 else hidden_dim
+        layers.append(nn.Linear(in_dim, hidden_dim))
+        if batchnorm:
+            layers.append(nn.BatchNorm1d(hidden_dim))
+        layers.append(get_activation(activation))
+        layers.append(nn.Dropout(dropout))
+    layers.append(nn.Linear(hidden_dim, output_dim))
+    return nn.Sequential(*layers)
+
 class TwoTowerModel(nn.Module):
     def __init__(self, num_skills, num_skill_per_user, num_jobs, 
                  num_skill_cats, num_skill_subcats, num_skill_types,
-                 num_job_groups, num_job_careers, emb_dim=256, dropout=0.2):
+                 num_job_groups, num_job_careers, emb_dim=256, dropout=0.2,
+                 mlp_depth=2, mlp_hidden=256, activation='relu', batchnorm=False):
         super().__init__()
         # Embedding for each skill ID
         self.skill_emb = nn.Embedding(num_skills, emb_dim)
@@ -18,22 +44,24 @@ class TwoTowerModel(nn.Module):
         self.job_group_emb = nn.Embedding(num_job_groups, 16)
         self.job_career_emb = nn.Embedding(num_job_careers, 16)
 
-        # MLPs for each tower
-        self.skill_mlp = nn.Sequential(
-            nn.Linear(emb_dim + 16 + 16 + 8, 256),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, emb_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout)
+        # Configurable MLPs for each tower
+        self.skill_mlp = make_mlp(
+            input_dim=emb_dim + 16 + 16 + 8,
+            hidden_dim=mlp_hidden,
+            output_dim=emb_dim,
+            depth=mlp_depth,
+            dropout=dropout,
+            activation=activation,
+            batchnorm=batchnorm
         )
-        self.job_mlp = nn.Sequential(
-            nn.Linear(emb_dim + 16 + 16, 256),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, emb_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout)
+        self.job_mlp = make_mlp(
+            input_dim=emb_dim + 16 + 16,
+            hidden_dim=mlp_hidden,
+            output_dim=emb_dim,
+            depth=mlp_depth,
+            dropout=dropout,
+            activation=activation,
+            batchnorm=batchnorm
         )
 
     def forward(self, skill_ids, job_ids, skill_cat_ids=None, skill_subcat_ids=None, skill_type_ids=None, job_group_ids=None, job_career_ids=None):

@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from .model import TwoTowerModel
+from common.metrics import mapk
 from common import config, seed
 
 SKILL_COLS = [f'skill_{i}' for i in range(1, 6)]
@@ -83,9 +84,16 @@ def train():
         cfg = yaml.safe_load(f)
 
     seed.set_seed(cfg.get('seed', 42))
+
+    # Load data
     train_df = pd.read_csv(config.RAW_DATA_DIR / 'Train.csv')
     skills_df = pd.read_csv(config.RAW_DATA_DIR / 'Skills.csv')
     occs_df = pd.read_csv(config.RAW_DATA_DIR / 'Occupations.csv')
+
+    # Split train/val
+    val_frac = cfg.get('val_frac', 0.1)
+    train_split = train_df.sample(frac=1-cfg.get('val_frac', 0.1), random_state=cfg.get('seed', 42))
+    val_split = train_df.drop(train_split.index)
 
     skill2idx, occ2idx, cat2idx, subcat2idx, type2idx, group2idx, career2idx = build_id_maps(train_df, skills_df, occs_df)
     num_skills = len(skill2idx)
@@ -100,35 +108,52 @@ def train():
     skill_meta = skills_df.set_index('ID')[['CATEGORY_NAME', 'SUBCATEGORY_NAME', 'TYPE']].to_dict('index')
     occ_meta = occs_df.set_index('ID')[['OCCUPATION_GROUP_NAME', 'CAREER_AREA_NAME']].to_dict('index')
 
+    num_neg = cfg.get('num_negatives', 2)
     skill_id_arr, job_id_arr, labels = create_training_samples(
-        train_df, skill2idx, occ2idx, num_neg=cfg.get('num_negatives', 2)
+        train_split, skill2idx, occ2idx, num_neg=num_neg
+    )
+    val_skill_id_arr, val_job_id_arr, val_labels = create_training_samples(
+        val_split, skill2idx, occ2idx, num_neg=num_neg
     )
 
-    skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr = [], [], [], [], []
-    for skill_ids, job_id in zip(skill_id_arr, job_id_arr):
-        cats, subcats, types = [], [], []
-        for idx in skill_ids:
-            sid = list(skill2idx.keys())[list(skill2idx.values()).index(idx)]
-            meta = skill_meta.get(sid, {'CATEGORY_NAME': list(cat2idx.keys())[0], 'SUBCATEGORY_NAME': list(subcat2idx.keys())[0], 'TYPE': list(type2idx.keys())[0]})
-            cats.append(cat2idx[meta['CATEGORY_NAME']])
-            subcats.append(subcat2idx[meta['SUBCATEGORY_NAME']])
-            types.append(type2idx[meta['TYPE']])
-        skill_cat_arr.append(cats)
-        skill_subcat_arr.append(subcats)
-        skill_type_arr.append(types)
-        oid = list(occ2idx.keys())[list(occ2idx.values()).index(job_id)]
-        meta = occ_meta.get(oid, {'OCCUPATION_GROUP_NAME': list(group2idx.keys())[0], 'CAREER_AREA_NAME': list(career2idx.keys())[0]})
-        job_group_arr.append(group2idx[meta['OCCUPATION_GROUP_NAME']])
-        job_career_arr.append(career2idx[meta['CAREER_AREA_NAME']])
+
+    def build_meta(skill_id_arr, job_id_arr):
+        skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr = [], [], [], [], []
+        for skill_ids, job_id in zip(skill_id_arr, job_id_arr):
+            cats, subcats, types = [], [], []
+            for idx in skill_ids:
+                sid = list(skill2idx.keys())[list(skill2idx.values()).index(idx)]
+                meta = skill_meta.get(sid, {'CATEGORY_NAME': list(cat2idx.keys())[0], 'SUBCATEGORY_NAME': list(subcat2idx.keys())[0], 'TYPE': list(type2idx.keys())[0]})
+                cats.append(cat2idx[meta['CATEGORY_NAME']])
+                subcats.append(subcat2idx[meta['SUBCATEGORY_NAME']])
+                types.append(type2idx[meta['TYPE']])
+            skill_cat_arr.append(cats)
+            skill_subcat_arr.append(subcats)
+            skill_type_arr.append(types)
+            oid = list(occ2idx.keys())[list(occ2idx.values()).index(job_id)]
+            meta = occ_meta.get(oid, {'OCCUPATION_GROUP_NAME': list(group2idx.keys())[0], 'CAREER_AREA_NAME': list(career2idx.keys())[0]})
+            job_group_arr.append(group2idx[meta['OCCUPATION_GROUP_NAME']])
+            job_career_arr.append(career2idx[meta['CAREER_AREA_NAME']])
+        return skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr
+
+    skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr = build_meta(skill_id_arr, job_id_arr)
+    val_skill_cat_arr, val_skill_subcat_arr, val_skill_type_arr, val_job_group_arr, val_job_career_arr = build_meta(val_skill_id_arr, val_job_id_arr)
 
     dataset = JobSkillMetaDataset(skill_id_arr, job_id_arr, labels, skill_cat_arr, skill_subcat_arr, skill_type_arr, job_group_arr, job_career_arr)
     loader = DataLoader(dataset, batch_size=cfg.get('batch_size', 128), shuffle=True)
+    val_dataset = JobSkillMetaDataset(val_skill_id_arr, val_job_id_arr, val_labels, val_skill_cat_arr, val_skill_subcat_arr, val_skill_type_arr, val_job_group_arr, val_job_career_arr)
+    val_loader = DataLoader(val_dataset, batch_size=cfg.get('batch_size', 128), shuffle=False)
 
     model = TwoTowerModel(
         num_skills=num_skills, num_skill_per_user=num_skill_per_user, num_jobs=num_jobs,
         num_skill_cats=num_skill_cats, num_skill_subcats=num_skill_subcats, num_skill_types=num_skill_types,
         num_job_groups=num_job_groups, num_job_careers=num_job_careers,
-        emb_dim=cfg.get('embedding_dim', 256), dropout=cfg.get('dropout', 0.2)
+        emb_dim=cfg.get('embedding_dim', 256),
+        dropout=cfg.get('dropout', 0.2),
+        mlp_depth=cfg.get('mlp_depth', 2),
+        mlp_hidden=cfg.get('mlp_hidden', 256),
+        activation=cfg.get('activation', 'relu'),
+        batchnorm=cfg.get('batchnorm', False)
     ).to(device)
 
     # Optimizer selection
@@ -152,6 +177,11 @@ def train():
 
     criterion = nn.BCEWithLogitsLoss()
 
+
+    best_val_loss = float('inf')
+    best_state = None
+    patience = cfg.get('early_stopping_patience', 20)
+    epochs_no_improve = 0
     model.train()
     for epoch in range(cfg.get('epochs', 30)):
         total_loss = 0
@@ -174,9 +204,44 @@ def train():
             total_loss += loss.item() * skill_ids.size(0)
         if scheduler is not None:
             scheduler.step()
-        print(f"Epoch {epoch+1}, Loss: {total_loss/len(dataset):.4f}")
+        train_loss = total_loss / len(dataset)
+
+        # Validation
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for skill_ids, job_ids, label, skill_cats, skill_subcats, skill_types, job_groups, job_careers in val_loader:
+                skill_ids = skill_ids.to(device)
+                job_ids = job_ids.to(device)
+                label = label.to(device)
+                skill_cats = skill_cats.to(device)
+                skill_subcats = skill_subcats.to(device)
+                skill_types = skill_types.to(device)
+                job_groups = job_groups.to(device)
+                job_careers = job_careers.to(device)
+                score = model.score(skill_ids, job_ids, skill_cats, skill_subcats, skill_types, job_groups, job_careers)
+                loss = criterion(score, label)
+                val_loss += loss.item() * skill_ids.size(0)
+        val_loss = val_loss / len(val_dataset)
+        print(f"Epoch {epoch+1}, Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}")
+        model.train()
+
+        # Save best model
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+        # Early stopping
+        if epochs_no_improve >= patience:
+            print(f"Early stopping at epoch {epoch+1}. Best Val Loss: {best_val_loss:.4f}")
+            break
+
 
     torch.save(model.state_dict(), 'twotower_model.pt')
+    if best_state is not None:
+        torch.save(best_state, 'twotower_model_best.pt')
     import pickle
     with open('twotower_skill2idx.pkl', 'wb') as f:
         pickle.dump(skill2idx, f)
@@ -192,6 +257,52 @@ def train():
         pickle.dump(group2idx, f)
     with open('twotower_career2idx.pkl', 'wb') as f:
         pickle.dump(career2idx, f)
+
+    # --- MAP@5 Evaluation ---
+    def compute_map(loader, dataset, desc):
+        model.eval()
+        all_true, all_pred = [], []
+        with torch.no_grad():
+            for skill_ids, job_ids, label, skill_cats, skill_subcats, skill_types, job_groups, job_careers in loader:
+                skill_ids = skill_ids.to(device)
+                skill_cats = skill_cats.to(device)
+                skill_subcats = skill_subcats.to(device)
+                skill_types = skill_types.to(device)
+                job_groups = job_groups.to(device)
+                job_careers = job_careers.to(device)
+                # For each sample, score against all jobs
+                for i in range(skill_ids.size(0)):
+                    s_ids = skill_ids[i].unsqueeze(0)
+                    s_cats = skill_cats[i].unsqueeze(0)
+                    s_subcats = skill_subcats[i].unsqueeze(0)
+                    s_types = skill_types[i].unsqueeze(0)
+                    s_groups = job_groups[i].unsqueeze(0)
+                    s_careers = job_careers[i].unsqueeze(0)
+                    # Score against all jobs
+                    all_job_ids = torch.arange(num_jobs, device=device)
+                    all_group_ids = torch.zeros_like(all_job_ids)
+                    all_career_ids = torch.zeros_like(all_job_ids)
+                    job_embs = model.job_emb(all_job_ids)
+                    group_embs = model.job_group_emb(all_group_ids)
+                    career_embs = model.job_career_emb(all_career_ids)
+                    job_vecs = torch.cat([job_embs, group_embs, career_embs], dim=-1)
+                    job_vecs = model.job_mlp(job_vecs)
+                    job_vecs = nn.functional.normalize(job_vecs, dim=-1)
+                    skill_emb, _ = model.forward(s_ids, all_job_ids[:1], s_cats, s_subcats, s_types, s_groups, s_careers)
+                    skill_emb = skill_emb.squeeze(0)
+                    scores = (skill_emb * job_vecs).sum(dim=-1)
+                    topk = torch.topk(scores, 5).indices.cpu().numpy().tolist()
+                    true_job = [job_ids[i].item()]
+                    all_true.append(true_job)
+                    all_pred.append(topk)
+        map5 = mapk(all_true, all_pred, k=5)
+        print(f"{desc} MAP@5: {map5:.4f}")
+        return map5
+
+    print("Evaluating MAP@5 on training set...")
+    compute_map(loader, dataset, desc="Train")
+    print("Evaluating MAP@5 on validation set...")
+    compute_map(val_loader, val_dataset, desc="Validation")
 
 if __name__ == '__main__':
     train()

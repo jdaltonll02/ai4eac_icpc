@@ -1,15 +1,23 @@
 # Two-tower model training configuration
-seed: 42
+seed: 99
 batch_size: 128
-epochs: 30
-learning_rate: 0.001
-embedding_dim: 256
+epochs: 300
+learning_rate: 0.008
+embedding_dim: 512
 dropout: 0.2
+# Number of negative samples per positive
 num_negatives: 2
 optimizer: adam
-weight_decay: 0.0
+weight_decay: 0.001
+# Early stopping patience (epochs with no improvement)
+early_stopping_patience: 20
 # Scheduler config example:
-# scheduler:
-#   type: StepLR
-#   step_size: 10
-#   gamma: 0.1
+scheduler:
+  type: StepLR
+  step_size: 10
+  gamma: 0.1
+# Model architecture tuning
+mlp_depth: 2
+mlp_hidden: 256
+activation: relu  # relu, gelu, tanh, leakyrelu
+batchnorm: false

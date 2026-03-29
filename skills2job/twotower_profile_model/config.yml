@@ -1,0 +1,20 @@
+seed: 42
+batch_size: 128
+epochs: 300
+learning_rate: 0.001
+weight_decay: 0.0001
+early_stopping_patience: 20
+hard_neg_weight: 0.5
+
+# Embedding and tower dimensions
+emb_dim: 256
+hidden_dim: 512
+output_dim: 256
+dropout: 0.1
+n_heads: 4
+
+# Dataset paths
+train_data: ../data/raw/Train.csv
+test_data: ../data/raw/Test.csv
+occupations_data: ../data/raw/Occupations.csv
+skills_data: ../data/raw/Skills.csv
